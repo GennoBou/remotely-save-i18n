@@ -1,5 +1,5 @@
-import { Buffer } from "buffer";
 import { Queue } from "@fyears/tsqueue";
+import { Buffer } from "buffer";
 import { getReasonPhrase } from "http-status-codes/build/cjs/utils-functions";
 import chunk from "lodash/chunk";
 import cloneDeep from "lodash/cloneDeep";
@@ -16,6 +16,7 @@ import type { Entity, WebdavConfig } from "./baseTypes";
 import { VALID_REQURL } from "./baseTypesObs";
 import { FakeFs } from "./fsAll";
 import { bufferToArrayBuffer, delay, splitFileSizeToChunkRanges } from "./misc";
+import { chooseWebdavAddress } from "./webdavFallback";
 
 /**
  * https://stackoverflow.com/questions/32850898/how-to-check-if-a-string-has-any-non-iso-8859-1-characters-with-javascript
@@ -39,6 +40,7 @@ function objKeyToLower(obj: Record<string, string>) {
 
 // @ts-ignore
 import { getPatcher } from "webdav/dist/web/index.js";
+
 if (VALID_REQURL) {
   getPatcher().patch(
     "request",
@@ -47,8 +49,11 @@ if (VALID_REQURL) {
       delete transformedHeaders["host"];
       delete transformedHeaders["content-length"];
 
-      const reqContentType =
-        transformedHeaders["accept"] ?? transformedHeaders["content-type"];
+      // accept を Content-Type として誤送信しないよう content-type のみを抽出し、重複送信を防ぐ
+      const reqContentType = transformedHeaders["content-type"];
+      if (reqContentType !== undefined) {
+        delete transformedHeaders["content-type"];
+      }
 
       const retractedHeaders = { ...transformedHeaders };
       if (retractedHeaders.hasOwnProperty("authorization")) {
@@ -264,11 +269,14 @@ export class FakeFsWebdav extends FakeFs {
   supportSabrePartial: boolean;
   isNextcloud: boolean;
   nextcloudUploadServerAddress: string;
+  concurrency: number;
+  private initialization?: Promise<void>;
 
   constructor(
     webdavConfig: WebdavConfig,
     vaultName: string,
-    saveUpdatedConfigFunc: () => Promise<any>
+    saveUpdatedConfigFunc: () => Promise<any>,
+    concurrency = 5
   ) {
     super();
     this.kind = "webdav";
@@ -282,14 +290,20 @@ export class FakeFsWebdav extends FakeFs {
     this.supportSabrePartial = false;
     this.isNextcloud = false;
     this.nextcloudUploadServerAddress = "";
+    this.concurrency = concurrency;
   }
 
   async _init() {
-    // init client if not inited
-    if (this.client !== undefined) {
-      return;
+    if (this.initialization === undefined) {
+      this.initialization = this.initializeClient().catch((err) => {
+        this.initialization = undefined;
+        throw err;
+      });
     }
+    await this.initialization;
+  }
 
+  private clientForAddress(address: string): WebDAVClient {
     const cacheHeader = {
       "Cache-Control": "no-cache",
     };
@@ -302,7 +316,7 @@ export class FakeFsWebdav extends FakeFs {
       this.webdavConfig.username !== "" &&
       this.webdavConfig.password !== ""
     ) {
-      this.client = createClient(this.webdavConfig.address, {
+      return createClient(address, {
         username: tryEncodeUsernamePassword(this.webdavConfig.username),
         password: tryEncodeUsernamePassword(this.webdavConfig.password),
         headers: headers,
@@ -313,10 +327,27 @@ export class FakeFsWebdav extends FakeFs {
       });
     } else {
       console.info("no password");
-      this.client = createClient(this.webdavConfig.address, {
+      return createClient(address, {
         headers: headers,
       });
     }
+  }
+
+  private async initializeClient() {
+    const address = await chooseWebdavAddress(
+      this.webdavConfig.address,
+      this.webdavConfig.fallbackAddress,
+      async (candidate) => {
+        const result = (await this.clientForAddress(candidate).stat(
+          `/${this.remoteBaseDir}/`,
+          { details: false }
+        )) as FileStat;
+        return result.type === "directory";
+      }
+    );
+    // webdavConfig はインスタンスごとの複製であるため、保存済みのプライマリアドレスは変更されない
+    this.webdavConfig.address = address;
+    this.client = this.clientForAddress(address);
 
     // check vault folder
     if (this.vaultFolderExists) {
@@ -449,8 +480,11 @@ export class FakeFsWebdav extends FakeFs {
     ) {
       // the remote doesn't support infinity propfind,
       // we need to do a bfs here
+      // 堅果云は同時 PROPFIND で 503 になりやすいため直列(1)に制限し、その他もユーザー設定の concurrency を上限とする
       const q = new Queue([`/${this.remoteBaseDir}`]);
-      const CHUNK_SIZE = 10;
+      const CHUNK_SIZE = this.webdavConfig.address.includes("jianguoyun.com")
+        ? 1
+        : Math.max(1, Math.min(this.concurrency, 10));
       while (q.length > 0) {
         const itemsToFetch: string[] = [];
         while (q.length > 0) {
@@ -919,8 +953,10 @@ export class FakeFsWebdav extends FakeFs {
       await this.client.deleteFile(remoteFileName);
       // console.info(`delete ${remoteFileName} succeeded`);
     } catch (err) {
+      // 削除失敗を握りつぶすと sync 層が prevSync 記録を消去し次回同期でファイルが復活するため再送出する
       console.error("some error while deleting");
       console.error(err);
+      throw err;
     }
   }
 

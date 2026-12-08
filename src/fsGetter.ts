@@ -28,7 +28,8 @@ export function getClient(
       return new FakeFsWebdav(
         settings.webdav,
         vaultName,
-        saveUpdatedConfigFunc
+        saveUpdatedConfigFunc,
+        settings.concurrency
       );
     case "dropbox":
       return new FakeFsDropbox(

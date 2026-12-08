@@ -2,19 +2,19 @@
 import AggregateError from "aggregate-error";
 import cloneDeep from "lodash/cloneDeep";
 import throttle from "lodash/throttle";
-import { FileText, RefreshCcw, RotateCcw, createElement } from "lucide";
+import { createElement, FileText, RefreshCcw, RotateCcw } from "lucide";
 import {
+  addIcon,
   Events,
   FileSystemAdapter,
   type Modal,
   Notice,
   Platform,
   Plugin,
-  type Setting,
-  TFolder,
-  addIcon,
   requireApiVersion,
+  type Setting,
   setIcon,
+  TFolder,
 } from "obsidian";
 import {
   DEFAULT_PRO_CONFIG,
@@ -95,15 +95,15 @@ import {
 import { DEFAULT_S3_CONFIG } from "./fsS3";
 import { DEFAULT_WEBDAV_CONFIG } from "./fsWebdav";
 import { DEFAULT_WEBDIS_CONFIG } from "./fsWebdis";
-import { I18n } from "./i18n";
 import type { LangTypeAndAuto, TransItemType } from "./i18n";
+import { I18n } from "./i18n";
 import { importQrCodeUri } from "./importExport";
 import {
-  type InternalDBs,
   clearAllLoggerOutputRecords,
   clearExpiredSyncPlanRecords,
   getLastFailedSyncTimeByVault,
   getLastSuccessSyncTimeByVault,
+  type InternalDBs,
   prepareDBs,
   upsertLastFailedSyncTimeByVault,
   upsertLastSuccessSyncTimeByVault,
@@ -646,56 +646,78 @@ export default class RemotelySavePlugin extends Plugin {
             this.settings.dropbox.clientID,
             this.oauth2Info.verifier,
             inputParams.code,
-            async (e: any) => {
+            async (e: unknown) => {
               new Notice(t("protocol_dropbox_connect_fail"));
               new Notice(`${e}`);
-              throw e;
             }
           );
 
           const self = this;
-          setConfigBySuccessfullAuthInplaceDropbox(
-            this.settings.dropbox,
-            authRes!,
-            () => self.saveSettings()
-          );
+          try {
+            if (authRes === undefined) {
+              throw Error(t("protocol_dropbox_connect_fail"));
+            }
+            await setConfigBySuccessfullAuthInplaceDropbox(
+              this.settings.dropbox,
+              authRes,
+              () => self.saveSettings()
+            );
 
-          const client = getClient(
-            this.settings,
-            this.app.vault.getName(),
-            () => self.saveSettings()
-          );
-          const username = await client.getUserDisplayName();
-          this.settings.dropbox.username = username;
-          await this.saveSettings();
+            const client = getClient(
+              this.settings,
+              this.app.vault.getName(),
+              () => self.saveSettings()
+            );
+            const username = await client.getUserDisplayName();
+            this.settings.dropbox.username = username;
+            await this.saveSettings();
 
-          new Notice(
-            t("protocol_dropbox_connect_succ", {
-              username: username,
-            })
-          );
+            new Notice(
+              t("protocol_dropbox_connect_succ", {
+                username: username,
+              })
+            );
 
-          this.oauth2Info.verifier = ""; // reset it
-          this.oauth2Info.helperModal?.close(); // close it
-          this.oauth2Info.helperModal = undefined;
+            this.oauth2Info.verifier = ""; // reset it
+            this.oauth2Info.helperModal?.close(); // close it
+            this.oauth2Info.helperModal = undefined;
 
-          this.oauth2Info.authDiv?.toggleClass(
-            "dropbox-auth-button-hide",
-            this.settings.dropbox.username !== ""
-          );
-          this.oauth2Info.authDiv = undefined;
+            this.oauth2Info.authDiv?.toggleClass(
+              "dropbox-auth-button-hide",
+              this.settings.dropbox.username !== ""
+            );
+            this.oauth2Info.authDiv = undefined;
 
-          this.oauth2Info.revokeAuthSetting?.setDesc(
-            t("protocol_dropbox_connect_succ_revoke", {
-              username: this.settings.dropbox.username,
-            })
-          );
-          this.oauth2Info.revokeAuthSetting = undefined;
-          this.oauth2Info.revokeDiv?.toggleClass(
-            "dropbox-revoke-auth-button-hide",
-            this.settings.dropbox.username === ""
-          );
-          this.oauth2Info.revokeDiv = undefined;
+            this.oauth2Info.revokeAuthSetting?.setDesc(
+              t("protocol_dropbox_connect_succ_revoke", {
+                username: this.settings.dropbox.username,
+              })
+            );
+            this.oauth2Info.revokeAuthSetting = undefined;
+            this.oauth2Info.revokeDiv?.toggleClass(
+              "dropbox-revoke-auth-button-hide",
+              this.settings.dropbox.username === ""
+            );
+            this.oauth2Info.revokeDiv = undefined;
+          } catch (e: unknown) {
+            // 接続モーダルが「接続中」のまま固まらないよう、失敗内容を表示して状態をリセットする
+            console.error(e);
+            new Notice(t("protocol_dropbox_connect_fail"));
+            new Notice(`${e}`);
+            if (this.oauth2Info.helperModal !== undefined) {
+              const k = this.oauth2Info.helperModal.contentEl;
+              k.empty();
+              k.createEl("p", {
+                text: `${t("protocol_dropbox_connect_fail")}`,
+              });
+              k.createEl("p", {
+                text: `${e}`,
+              });
+            }
+            this.oauth2Info.verifier = "";
+            this.oauth2Info.helperModal = undefined;
+            throw e;
+          }
         } else {
           new Notice(t("protocol_dropbox_connect_fail"));
           throw Error(
@@ -1860,19 +1882,21 @@ export default class RemotelySavePlugin extends Plugin {
   }
 
   enableAutoSyncIfSet() {
-    if (
-      this.settings.autoRunEveryMilliseconds !== undefined &&
-      this.settings.autoRunEveryMilliseconds !== null &&
-      this.settings.autoRunEveryMilliseconds > 0
-    ) {
-      this.app.workspace.onLayoutReady(() => {
+    this.app.workspace.onLayoutReady(() => {
+      if (this.autoRunIntervalID !== undefined) {
+        window.clearInterval(this.autoRunIntervalID);
+        this.autoRunIntervalID = undefined;
+      }
+
+      const interval = this.settings.autoRunEveryMilliseconds ?? -1;
+      if (interval > 0) {
         const intervalID = window.setInterval(() => {
           this.syncRun("auto");
-        }, this.settings.autoRunEveryMilliseconds);
+        }, interval);
         this.autoRunIntervalID = intervalID;
         this.registerInterval(intervalID);
-      });
-    }
+      }
+    });
   }
 
   enableInitSyncIfSet() {

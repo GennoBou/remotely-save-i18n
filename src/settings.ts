@@ -1,14 +1,24 @@
-import { Eye, EyeOff, createElement } from "lucide";
+import cloneDeep from "lodash/cloneDeep";
+import { createElement, Eye, EyeOff } from "lucide";
+import type { TextComponent } from "obsidian";
 import {
   type App,
   Modal,
   Notice,
   Platform,
   PluginSettingTab,
-  Setting,
   requireApiVersion,
+  Setting,
 } from "obsidian";
-import type { TextComponent } from "obsidian";
+import { generateAzureBlobStorageSettingsPart } from "../pro/src/settingsAzureBlobStorage";
+import { generateBoxSettingsPart } from "../pro/src/settingsBox";
+import { generateClearDupFilesSettingsPart } from "../pro/src/settingsClearDupFiles";
+import { generateGoogleDriveSettingsPart } from "../pro/src/settingsGoogleDrive";
+import { generateKoofrSettingsPart } from "../pro/src/settingsKoofr";
+import { generateOnedriveFullSettingsPart } from "../pro/src/settingsOnedriveFull";
+import { generatePCloudSettingsPart } from "../pro/src/settingsPCloud";
+import { generateProSettingsPart } from "../pro/src/settingsPro";
+import { generateYandexDiskSettingsPart } from "../pro/src/settingsYandexDisk";
 import type {
   CipherMethodType,
   ConflictActionType,
@@ -19,17 +29,6 @@ import type {
   SyncDirectionType,
   WebdavAuthType,
 } from "./baseTypes";
-
-import cloneDeep from "lodash/cloneDeep";
-import { generateAzureBlobStorageSettingsPart } from "../pro/src/settingsAzureBlobStorage";
-import { generateBoxSettingsPart } from "../pro/src/settingsBox";
-import { generateClearDupFilesSettingsPart } from "../pro/src/settingsClearDupFiles";
-import { generateGoogleDriveSettingsPart } from "../pro/src/settingsGoogleDrive";
-import { generateKoofrSettingsPart } from "../pro/src/settingsKoofr";
-import { generateOnedriveFullSettingsPart } from "../pro/src/settingsOnedriveFull";
-import { generatePCloudSettingsPart } from "../pro/src/settingsPCloud";
-import { generateProSettingsPart } from "../pro/src/settingsPro";
-import { generateYandexDiskSettingsPart } from "../pro/src/settingsYandexDisk";
 import { API_VER_ENSURE_REQURL_OK, VALID_REQURL } from "./baseTypesObs";
 import { messyConfigToNormal } from "./configPersist";
 import {
@@ -1547,6 +1546,18 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
       );
 
     new Setting(webdavDiv)
+      .setName(t("settings_webdav_fallback"))
+      .setDesc(t("settings_webdav_fallback_desc"))
+      .addText((text) =>
+        text
+          .setValue(this.plugin.settings.webdav.fallbackAddress ?? "")
+          .onChange(async (value) => {
+            this.plugin.settings.webdav.fallbackAddress = value.trim();
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(webdavDiv)
       .setName(t("settings_webdav_user"))
       .setDesc(t("settings_webdav_user_desc"))
       .addText((text) => {
@@ -1756,6 +1767,18 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
           .onChange(async (value) => {
             this.plugin.settings.webdis.address = value.trim();
             // normally saved
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(webdavDiv)
+      .setName(t("settings_webdav_fallback"))
+      .setDesc(t("settings_webdav_fallback_desc"))
+      .addText((text) =>
+        text
+          .setValue(this.plugin.settings.webdav.fallbackAddress ?? "")
+          .onChange(async (value) => {
+            this.plugin.settings.webdav.fallbackAddress = value.trim();
             await this.plugin.saveSettings();
           })
       );
@@ -2094,32 +2117,17 @@ export class RemotelySaveSettingTab extends PluginSettingTab {
         dropdown.addOption(`${1000 * 60 * 5}`, t("settings_autorun_5min"));
         dropdown.addOption(`${1000 * 60 * 10}`, t("settings_autorun_10min"));
         dropdown.addOption(`${1000 * 60 * 30}`, t("settings_autorun_30min"));
+        dropdown.addOption(`${1000 * 60 * 60}`, t("settings_autorun_60min"));
+        dropdown.addOption(`${1000 * 60 * 90}`, t("settings_autorun_90min"));
+        dropdown.addOption(`${1000 * 60 * 120}`, t("settings_autorun_120min"));
 
         dropdown
           .setValue(`${this.plugin.settings.autoRunEveryMilliseconds}`)
           .onChange(async (val: string) => {
-            const realVal = Number.parseInt(val);
-            this.plugin.settings.autoRunEveryMilliseconds = realVal;
+            this.plugin.settings.autoRunEveryMilliseconds =
+              Number.parseInt(val);
             await this.plugin.saveSettings();
-            if (
-              (realVal === undefined || realVal === null || realVal <= 0) &&
-              this.plugin.autoRunIntervalID !== undefined
-            ) {
-              // clear
-              window.clearInterval(this.plugin.autoRunIntervalID);
-              this.plugin.autoRunIntervalID = undefined;
-            } else if (
-              realVal !== undefined &&
-              realVal !== null &&
-              realVal > 0
-            ) {
-              const intervalID = window.setInterval(() => {
-                console.info("auto run from settings.ts");
-                this.plugin.syncRun("auto");
-              }, realVal);
-              this.plugin.autoRunIntervalID = intervalID;
-              this.plugin.registerInterval(intervalID);
-            }
+            this.plugin.enableAutoSyncIfSet();
           });
       });
 
