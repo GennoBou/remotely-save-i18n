@@ -26,12 +26,39 @@ export class I18n {
     await this.saveSettingFunc(anotherLang);
   }
 
+  /**
+   * Obsidian の設定で選択されている言語を検出する。
+   *
+   * `moment.locale()` は起動タイミングや他プラグインによる上書きの影響を受けやすいため、
+   * まず Obsidian が `localStorage` の `"language"` キーに保存している値を参照し、
+   * 取得できない場合のみ `moment.locale()` へフォールバックする。
+   */
+  private detectLang(): string {
+    let raw = "";
+    try {
+      raw = window.localStorage.getItem("language") ?? "";
+    } catch {
+      // 一部環境で localStorage が利用できない場合は下のフォールバックを使う
+    }
+    if (!raw) {
+      raw = moment.locale();
+    }
+    const normalized = raw.toLowerCase().replace("-", "_");
+    if (normalized === "zh" || normalized === "zh_hans") {
+      return "zh_cn";
+    }
+    return normalized;
+  }
+
   _get(key: TransItemType) {
-    let realLang = this.lang;
-    if (this.lang === "auto" && moment.locale().replace("-", "_") in LANGS) {
-      realLang = moment.locale().replace("-", "_") as LangType;
-    } else {
-      realLang = "en";
+    let realLang: LangType = "en";
+    if (this.lang === "auto") {
+      const detected = this.detectLang();
+      if (detected in LANGS) {
+        realLang = detected as LangType;
+      }
+    } else if (this.lang in LANGS) {
+      realLang = this.lang;
     }
 
     const res: string =
