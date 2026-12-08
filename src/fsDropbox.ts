@@ -1,5 +1,5 @@
-import { Dropbox, DropboxAuth } from "dropbox";
 import type { DropboxResponse, DropboxResponseError, files } from "dropbox";
+import { Dropbox, DropboxAuth } from "dropbox";
 import random from "lodash/random";
 import {
   COMMAND_CALLBACK_DROPBOX,
@@ -30,6 +30,11 @@ export const DEFAULT_DROPBOX_CONFIG: DropboxConfig = {
   username: "",
   credentialsShouldBeDeletedAtTime: 0,
 };
+
+// Dropbox の /files/upload は 150 MB 未満が上限のため、余裕を持って 100 MiB 超からアップロードセッションに切り替える
+export const DROPBOX_UPLOAD_SESSION_THRESHOLD = 100 * 1024 * 1024;
+// アップロードセッションのチャンクサイズ（最終チャンク以外は 4 MiB の倍数かつ 150 MB 以下が必須）
+export const DROPBOX_UPLOAD_SESSION_CHUNK_SIZE = 32 * 1024 * 1024;
 
 const getDropboxPath = (fileOrFolderPath: string, remoteBaseDir: string) => {
   let key = fileOrFolderPath;
@@ -303,6 +308,7 @@ export const sendAuthReq = async (
     if (errorCallBack !== undefined) {
       await errorCallBack(e);
     }
+    throw e;
   }
 };
 
@@ -643,21 +649,24 @@ export class FakeFsDropbox extends FakeFs {
       .toISOString()
       .replace(/\.\d{3}Z$/, "Z");
 
-    // in dropbox, we don't need to create folders before uploading! cool!
-    // TODO: filesUploadSession for larger files (>=150 MB)
-
-    await retryReq(
-      () =>
-        this.dropbox.filesUpload({
-          path: key,
-          contents: content,
-          mode: {
-            ".tag": "overwrite",
-          },
-          client_modified: mtimeStr,
-        }),
-      origKey // hint
-    );
+    // Dropbox の簡易アップロード (/files/upload) は 150 MB までしか受け付けないため、
+    // 閾値を超える大きなファイルはアップロードセッションで分割送信する
+    if (content.byteLength > DROPBOX_UPLOAD_SESSION_THRESHOLD) {
+      await this._writeLargeFileViaSession(key, content, mtimeStr, origKey);
+    } else {
+      await retryReq(
+        () =>
+          this.dropbox.filesUpload({
+            path: key,
+            contents: content,
+            mode: {
+              ".tag": "overwrite",
+            },
+            client_modified: mtimeStr,
+          }),
+        origKey // hint
+      );
+    }
 
     // we want to mark that parent folders are created
     if (this.foldersCreatedBefore !== undefined) {
@@ -669,6 +678,67 @@ export class FakeFsDropbox extends FakeFs {
       }
     }
     return await this._statFromRoot(key);
+  }
+
+  /**
+   * 大きなファイルを Dropbox アップロードセッション（start -> append_v2 -> finish）で分割アップロードする。
+   */
+  async _writeLargeFileViaSession(
+    key: string,
+    content: ArrayBuffer,
+    mtimeStr: string,
+    origKey: string,
+    chunkSize: number = DROPBOX_UPLOAD_SESSION_CHUNK_SIZE
+  ): Promise<void> {
+    const total = content.byteLength;
+    const hint = `${origKey} (upload session, ${total} bytes)`;
+
+    // 先頭チャンクでセッションを開始
+    let offset = Math.min(chunkSize, total);
+    const startRsp = await retryReq(
+      () =>
+        this.dropbox.filesUploadSessionStart({
+          close: false,
+          contents: content.slice(0, offset),
+        }),
+      `${hint}: start`
+    );
+    const sessionId = startRsp?.result?.session_id;
+    if (sessionId === undefined || sessionId === "") {
+      throw new Error(`${hint}: Dropbox did not return an upload session id`);
+    }
+
+    // 中間チャンク：最後の finish 用に少なくとも 1 チャンク分以下を残す
+    while (total - offset > chunkSize) {
+      const end = offset + chunkSize;
+      const thisOffset = offset;
+      await retryReq(
+        () =>
+          this.dropbox.filesUploadSessionAppendV2({
+            cursor: { session_id: sessionId, offset: thisOffset },
+            close: false,
+            contents: content.slice(thisOffset, end),
+          }),
+        `${hint}: append at ${thisOffset}`
+      );
+      offset = end;
+    }
+
+    // 最終チャンクを送信してコミット
+    const finalOffset = offset;
+    await retryReq(
+      () =>
+        this.dropbox.filesUploadSessionFinish({
+          cursor: { session_id: sessionId, offset: finalOffset },
+          commit: {
+            path: key,
+            mode: { ".tag": "overwrite" },
+            client_modified: mtimeStr,
+          },
+          contents: content.slice(finalOffset, total),
+        }),
+      `${hint}: finish at ${finalOffset}`
+    );
   }
 
   async readFile(key: string): Promise<ArrayBuffer> {
@@ -718,8 +788,10 @@ export class FakeFsDropbox extends FakeFs {
         `${key1}=>${key2}` // just a hint here
       );
     } catch (err) {
+      // 移動失敗を握りつぶすと prevSync 記録との不整合を起こすためログ出力後に再送出する
       console.error("some error while moving");
       console.error(err);
+      throw err;
     }
   }
 
@@ -738,15 +810,18 @@ export class FakeFsDropbox extends FakeFs {
           }),
         key // just a hint here
       );
-    } catch (err: any) {
-      // An already-absent remote file is fine: delete is idempotent.
-      // But EVERY other failure (network / 429-exhausted / permission) MUST
-      // propagate. Otherwise the caller treats the delete as successful and
-      // clears the prevSync record, so the still-present remote file is seen
-      // as "new" and re-downloaded on the next sync (deleted file resurrected).
-      const summary: string =
-        (err?.error?.error_summary as string) ?? `${err?.message ?? ""}`;
-      if (summary.includes("not_found")) {
+    } catch (err: unknown) {
+      // 他端末等により既に削除済み (409 path_lookup/not_found) の場合のみ冪等成功とみなし、
+      // それ以外の失敗は prevSync 記録が消えて削除済みファイルが復活するのを防ぐため再送出する
+      const dropboxError = err as DropboxResponseError<{
+        error: files.DeleteError;
+      }>;
+      const deleteError = dropboxError?.error?.error;
+      if (
+        dropboxError?.status === 409 &&
+        deleteError?.[".tag"] === "path_lookup" &&
+        deleteError.path_lookup?.[".tag"] === "not_found"
+      ) {
         console.warn(
           `rm: remote ${remoteFileName} already absent, treating as deleted`
         );

@@ -1,7 +1,6 @@
-import * as path from "path";
-import type { Vault } from "obsidian";
-
 import emojiRegex from "emoji-regex";
+import type { Vault } from "obsidian";
+import * as path from "path";
 import { base32 } from "rfc4648";
 import XRegExp from "xregexp";
 
@@ -90,7 +89,35 @@ export const mkdirpInVault = async (thePath: string, vault: Vault) => {
 export const bufferToArrayBuffer = (
   b: Buffer | Uint8Array<ArrayBuffer> | ArrayBufferView
 ) => {
-  return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+  return b.buffer.slice(
+    b.byteOffset,
+    b.byteOffset + b.byteLength
+  ) as ArrayBuffer;
+};
+
+/**
+ * Graph の `/me` プロファイルエンドポイントが一時的に失敗しても Drive API 自体は
+ * 正常に動作している場合があるため、表示名取得用に `/drive` 応答から所有者名を抽出する。
+ */
+export const extractDisplayNameFromDriveInfo = (
+  drive: unknown
+): string | undefined => {
+  if (typeof drive !== "object" || drive === null) {
+    return undefined;
+  }
+  const record = drive as {
+    lastModifiedBy?: { user?: { displayName?: unknown } };
+    createdBy?: { user?: { displayName?: unknown } };
+  };
+  const lastModifiedName = record.lastModifiedBy?.user?.displayName;
+  if (typeof lastModifiedName === "string" && lastModifiedName !== "") {
+    return lastModifiedName;
+  }
+  const createdName = record.createdBy?.user?.displayName;
+  if (typeof createdName === "string" && createdName !== "") {
+    return createdName;
+  }
+  return undefined;
 };
 
 /**
@@ -669,7 +696,7 @@ export const fixEntityListCasesInplace = (entities: { keyRaw: string }[]) => {
  * @returns bytes
  */
 export const roughSizeOfObject = (object: any) => {
-  const objectList: any[] = [];
+  const seenObjects = new Set<unknown>();
   const stack = [object];
   let bytes = 0;
 
@@ -687,8 +714,8 @@ export const roughSizeOfObject = (object: any) => {
         bytes += 8;
         break;
       case "object":
-        if (!objectList.includes(value)) {
-          objectList.push(value);
+        if (!seenObjects.has(value)) {
+          seenObjects.add(value);
           for (const prop in value) {
             if (value.hasOwnProperty(prop)) {
               stack.push(value[prop]);

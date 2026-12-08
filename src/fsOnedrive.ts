@@ -19,7 +19,7 @@ import {
 } from "./baseTypes";
 import { VALID_REQURL } from "./baseTypesObs";
 import { FakeFs } from "./fsAll";
-import { bufferToArrayBuffer } from "./misc";
+import { bufferToArrayBuffer, extractDisplayNameFromDriveInfo } from "./misc";
 import { computeAccessTokenExpiresAtTime } from "./oauthLogic";
 
 const SCOPES = ["User.Read", "Files.ReadWrite.AppFolder", "offline_access"];
@@ -1123,8 +1123,15 @@ export class FakeFsOnedrive extends FakeFs {
       }
     } catch (err) {
       console.debug(err);
-      callbackFunc?.(err);
-      return false;
+      // `/me` プロファイル障害時でも Drive 自体が利用可能なら接続確認を続行する
+      try {
+        await this._init();
+        return await this.checkConnectCommonOps(callbackFunc);
+      } catch (err2) {
+        console.debug(err2);
+        callbackFunc?.(err2);
+        return false;
+      }
     }
 
     return await this.checkConnectCommonOps(callbackFunc);
@@ -1132,8 +1139,23 @@ export class FakeFsOnedrive extends FakeFs {
 
   async getUserDisplayName() {
     await this._init();
-    const res: User = await this._getJson("/me?$select=displayName");
-    return res.displayName || "<unknown display name>";
+    try {
+      const res: User = await this._getJson("/me?$select=displayName");
+      if (res.displayName) {
+        return res.displayName;
+      }
+    } catch (err) {
+      console.debug(`falling back to /drive for display name: ${err}`);
+    }
+    try {
+      const drive = await this._getJson(
+        "/drive?$select=createdBy,lastModifiedBy"
+      );
+      return extractDisplayNameFromDriveInfo(drive) || "<unknown display name>";
+    } catch (err) {
+      console.debug(err);
+      return "<unknown display name>";
+    }
   }
 
   /**
